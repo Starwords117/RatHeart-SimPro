@@ -48,7 +48,7 @@ jobs:
         with:
           tagName: ${{ github.ref_name }}
           releaseName: 'RatHeart-SimPro ${{ github.ref_name }}'
-          releaseBody: '大鼠心血管药理实验模拟桌面版(Tauri)。完整发布说明见 docs/RELEASE_NOTES_v0.2.0.md。'
+          releaseBody: '大鼠心血管药理实验模拟桌面版(Tauri)。完整发布说明见 docs/RELEASE_NOTES_v0.2.1.md。'
           releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}
