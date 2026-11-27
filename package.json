@@ -8,7 +8,7 @@
   "homepage": "https://github.com/Starwords117/RatHeart-SimPro",
   "scripts": {
     "build": "node scripts/build.mjs",
-    "test": "node tests/core-checks.mjs && node tests/worker-check.mjs && node tests/broadcast-e2e.mjs",
+    "test": "node tests/core-checks.mjs && node tests/worker-check.mjs && node tests/waveform-checks.mjs && node tests/broadcast-e2e.mjs",
     "start": "node scripts/serve.mjs",
     "dev": "npm start",
     "desktop": "npm run build && tauri dev",

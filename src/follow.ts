@@ -1,6 +1,8 @@
 /* 授课跟随页：增量拉取老师端的大鼠实验状态、五通道曲线与操作事件。
  * 不含本地仿真；HTTP 轮询比 SSE 更健壮（不受 Service Worker/代理影响）。 */
 
+import { ENVELOPE_MIN_POINTS, MAX_COLUMNS, allocColumns, columnExtrema, drawColumns } from './waveform.js';
+
 const $ = <T extends HTMLElement = HTMLElement>(selector: string) => document.querySelector<T>(selector)!;
 const canvas = $<HTMLCanvasElement>('#trace-canvas');
 const context = canvas.getContext('2d')!;
@@ -9,6 +11,8 @@ let frames: { t: number; abp: number; lvp: number; vbp: number; hf: number; hr: 
 let events: any[] = [];
 let dirty = true;
 let lastRenderedEventCount = -1;
+// 宽窗口逐列包络的列缓冲(服务器只保留最近 18000 帧,直接扫帧即可,无需金字塔)
+const columns = allocColumns();
 
 const CHANNEL_KEYS = ['abp', 'lvp', 'vbp', 'hf', 'hr'] as const;
 const CHANNEL_COLORS: Record<string, string> = { abp: '#b03a2e', lvp: '#245e9c', vbp: '#2e8b74', hf: '#b06f2e', hr: '#3a7d44' };
@@ -96,7 +100,10 @@ function drawChart(): void {
   const pw = width - left - right, ph = height - top - bottom;
   const bandGap = 18;
   const bandH = (ph - bandGap * (CHANNEL_KEYS.length - 1)) / CHANNEL_KEYS.length;
-  const stride = Math.max(1, Math.floor((end - start) / (pw * 2)));
+  // 24 s 及以上的窗口每像素有多帧数据:折线描边在没有 GPU 的机器上由 CPU 软件光栅化,
+  // 一帧要几十毫秒——与教师端同一规则,改画逐像素列 min/max 竖条;12 s 及以下保持折线
+  const envelope = end - start > ENVELOPE_MIN_POINTS && Math.floor(pw) <= MAX_COLUMNS;
+  const stride = envelope ? 1 : Math.max(1, Math.floor((end - start) / (pw * 2)));
   const t0 = frames[start].t, t1 = frames[end - 1].t;
 
   // 事件标记（只标注实验操作，与实验台一致；状态类事件不上图）
@@ -121,7 +128,12 @@ function drawChart(): void {
   CHANNEL_KEYS.forEach((key, ch) => {
     const bandTop = top + ch * (bandH + bandGap);
     let ymax = CHANNEL_DEFAULT_MAX[key];
-    for (let i = start; i < end; i += stride) if (frames[i][key] > ymax) ymax = frames[i][key] * 1.15;
+    if (envelope) {
+      columnExtrema(frames, key, start, end, pw, columns);
+      for (let c = 0; c < Math.floor(pw); c++) if (columns.hi[c] > ymax) ymax = columns.hi[c] * 1.15;
+    } else {
+      for (let i = start; i < end; i += stride) if (frames[i][key] > ymax) ymax = frames[i][key] * 1.15;
+    }
     if (key === 'hr') ymax = Math.max(ymax, 400);
     const ymin = 0;
     const yOf = (v: number) => bandTop + bandH - ((v - ymin) / (ymax - ymin)) * bandH;
@@ -140,19 +152,25 @@ function drawChart(): void {
     ctx.textAlign = 'left'; ctx.fillStyle = '#626d77'; ctx.font = '10px "Microsoft YaHei", sans-serif';
     ctx.fillText(`${CHANNEL_LABELS[key]}  ${key === 'hr' ? 'bpm' : key === 'hf' ? '' : 'mmHg'}`, left + 6, bandTop + 12);
     ctx.save(); ctx.beginPath(); ctx.rect(left, bandTop, pw, bandH); ctx.clip();
-    ctx.strokeStyle = CHANNEL_COLORS[key]; ctx.lineWidth = 1.2; ctx.beginPath();
-    let pen = false;
-    for (let i = start; i < end; i += stride) {
-      const stop = Math.min(end, i + stride);
-      let minI = i, maxI = i;
-      for (let j = i; j < stop; j++) { if (frames[j][key] < frames[minI][key]) minI = j; if (frames[j][key] > frames[maxI][key]) maxI = j; }
-      const first = Math.min(minI, maxI), second = Math.max(minI, maxI);
-      for (const idx of stride > 1 ? [first, second] : [i]) {
-        const xx = left + ((idx - start) / (end - start - 1)) * pw;
-        if (!pen) { ctx.moveTo(xx, yOf(frames[idx][key])); pen = true; } else ctx.lineTo(xx, yOf(frames[idx][key]));
+    if (envelope) {
+      ctx.fillStyle = CHANNEL_COLORS[key];
+      drawColumns(ctx, columns, pw, left, dpr, ymin, ymax, bandH, yOf);
+    } else {
+      ctx.strokeStyle = CHANNEL_COLORS[key]; ctx.lineWidth = 1.2; ctx.beginPath();
+      let pen = false;
+      for (let i = start; i < end; i += stride) {
+        const stop = Math.min(end, i + stride);
+        let minI = i, maxI = i;
+        for (let j = i; j < stop; j++) { if (frames[j][key] < frames[minI][key]) minI = j; if (frames[j][key] > frames[maxI][key]) maxI = j; }
+        const first = Math.min(minI, maxI), second = Math.max(minI, maxI);
+        for (const idx of stride > 1 ? [first, second] : [i]) {
+          const xx = left + ((idx - start) / (end - start - 1)) * pw;
+          if (!pen) { ctx.moveTo(xx, yOf(frames[idx][key])); pen = true; } else ctx.lineTo(xx, yOf(frames[idx][key]));
+        }
       }
+      ctx.stroke();
     }
-    ctx.stroke(); ctx.restore();
+    ctx.restore();
   });
 
   ctx.fillStyle = '#626d77'; ctx.font = '10px Consolas, monospace'; ctx.textAlign = 'center';

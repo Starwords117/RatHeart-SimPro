@@ -7,6 +7,7 @@ import { DRUGS, NERVE_PATHWAYS, drugById, doseList } from './catalog.js';
 import type { DrugDefinition } from './catalog.js';
 import { MODEL_VERSION, DEFAULT_WINDOW_POINTS, MIN_WINDOW_POINTS, MAX_WINDOW_POINTS, CH_SCALE, SAMPLE_DT } from './core.js';
 import type { Frame, ExperimentEvent, SessionState, Snapshot } from './core.js';
+import { ENVELOPE_MIN_POINTS, MAX_COLUMNS, MinMaxPyramid, allocColumns, columnExtrema, drawColumns } from './waveform.js';
 
 const $ = <T extends HTMLElement = HTMLElement>(selector: string) => document.querySelector<T>(selector)!;
 const worker = new Worker(new URL('./simulation.worker.js', import.meta.url), { type: 'module' });
@@ -25,6 +26,7 @@ let historyEnd: number | null = null;
 let dirty = true;
 let toastTimer: ReturnType<typeof setTimeout>;
 let broadcasting = false;
+let autosaved = { points: -1, events: -1 };   // 最近一次自动保存时的进度(数据未变则跳过)
 
 const INK = '#202428', GRID = '#e7eaee', GRID_BASE = '#aab3bc', MUTED = '#606970';
 const CHANNEL_COLORS: Record<string, string> = { abp: '#b03a2e', lvp: '#245e9c', vbp: '#2e8b74', hf: '#b06f2e', hr: '#3a7d44' };
@@ -33,6 +35,9 @@ const CHANNEL_KEYS = ['abp', 'lvp', 'vbp', 'hf', 'hr'] as const;
 const CHANNEL_DEFAULT_MAX: Record<string, number> = { abp: 220, lvp: 220, vbp: 20, hf: 20, hr: 400 };
 const EVENT_COLORS: Record<string, string> = { dose: '#78818a', stimulus: '#8b7552', death: '#b03a2e', import: '#9aa4ad' };
 let currentRange = { start: 0, end: DEFAULT_WINDOW_POINTS, left: 46, right: 12, top: 8, bottom: 30, width: 800, height: 420 };
+// 宽窗口的逐列包络:min/max 金字塔随新帧增量维护(每级 O(1)/帧),列缓冲复用
+const pyramid = new MinMaxPyramid();
+const columns = allocColumns();
 
 // ---------------- 基础工具 ----------------
 
@@ -203,7 +208,11 @@ function drawChart(): void {
   // (用 globalThis:本函数内有局部 const window=窗口样本数,会遮蔽全局 window)
   (globalThis as any).__chartRange = { start, end, frames: frames.length };
   const visibleCount = end - start;
-  const stride = Math.max(1, Math.floor(visibleCount / (plotW * 2)));
+  // 超过 12 s 的窗口(24 s / 48 s / 96 s / 全部记录)每像素有多帧数据:折线描边在没有
+  // GPU 的机器上由 CPU 软件光栅化,一帧要几十毫秒——改画逐像素列 min/max 竖条;
+  // 12 s 及以下保持折线外观不变
+  const envelope = visibleCount > ENVELOPE_MIN_POINTS && plotW <= MAX_COLUMNS;
+  const stride = envelope ? 1 : Math.max(1, Math.floor(visibleCount / (plotW * 2)));
   const ovDur = () => (frames[Math.min(end, frames.length) - 1]?.t ?? 0) - (frames[start]?.t ?? 0);
 
   // 事件标记（跨全部通道）
@@ -244,9 +253,15 @@ function drawChart(): void {
   CHANNEL_KEYS.forEach((key, ch) => {
     const bandTop = top + ch * (bandH + bandGap);
     let ymax = CHANNEL_DEFAULT_MAX[key];
-    for (let i = start; i < end; i += stride) {
-      const v = frames[i][key];
-      if (v > ymax) ymax = v * 1.15;
+    if (envelope) {
+      // 量程取窗口内真实峰值(金字塔,O(列数)),不再随帧数线性增长
+      columnExtrema(frames, key, start, end, plotW, columns, pyramid);
+      for (let c = 0; c < plotW; c++) if (columns.hi[c] > ymax) ymax = columns.hi[c] * 1.15;
+    } else {
+      for (let i = start; i < end; i += stride) {
+        const v = frames[i][key];
+        if (v > ymax) ymax = v * 1.15;
+      }
     }
     // 对比叠加峰值纳入量程(网格/曲线/叠加共用同一标度)
     for (const ov of overlays) {
@@ -310,31 +325,36 @@ function drawChart(): void {
       }
     }
 
-    // 波形（min/max 抽稀保留脉冲形状）
+    // 波形:宽窗口逐列 min/max 竖条;窄窗口折线(min/max 抽稀保留脉冲形状)
     context.save();
     context.beginPath();
     context.rect(left, bandTop, plotW, bandH);
     context.clip();
-    context.strokeStyle = CHANNEL_COLORS[key];
-    context.lineWidth = 1.4;
-    context.beginPath();
-    let pen = false;
-    for (let i = start; i < end; i += stride) {
-      const stop = Math.min(end, i + stride);
-      let min = frames[i][key], max = min, minI = i, maxI = i;
-      for (let j = i; j < stop; j++) {
-        const v = frames[j][key];
-        if (v < min) { min = v; minI = j; }
-        if (v > max) { max = v; maxI = j; }
+    if (envelope) {
+      context.fillStyle = CHANNEL_COLORS[key];
+      drawColumns(context, columns, plotW, left, dpr, ymin, ymax, bandH, yOf);
+    } else {
+      context.strokeStyle = CHANNEL_COLORS[key];
+      context.lineWidth = 1.4;
+      context.beginPath();
+      let pen = false;
+      for (let i = start; i < end; i += stride) {
+        const stop = Math.min(end, i + stride);
+        let min = frames[i][key], max = min, minI = i, maxI = i;
+        for (let j = i; j < stop; j++) {
+          const v = frames[j][key];
+          if (v < min) { min = v; minI = j; }
+          if (v > max) { max = v; maxI = j; }
+        }
+        const first = Math.min(minI, maxI), second = Math.max(minI, maxI);
+        for (const idx of stride > 1 ? [first, second] : [i]) {
+          const x = left + ((idx - start) / (visibleCount - 1)) * plotW;
+          if (!pen) { context.moveTo(x, yOf(frames[idx][key])); pen = true; }
+          else context.lineTo(x, yOf(frames[idx][key]));
+        }
       }
-      const first = Math.min(minI, maxI), second = Math.max(minI, maxI);
-      for (const idx of stride > 1 ? [first, second] : [i]) {
-        const x = left + ((idx - start) / (visibleCount - 1)) * plotW;
-        if (!pen) { context.moveTo(x, yOf(frames[idx][key])); pen = true; }
-        else context.lineTo(x, yOf(frames[idx][key]));
-      }
+      context.stroke();
     }
-    context.stroke();
     context.restore();
   });
 
@@ -576,8 +596,14 @@ worker.onmessage = (event: MessageEvent) => {
       (globalThis as any).__simTime = state.time;      // 调试标定用
       (globalThis as any).__simSpeed = state.speed;
       activeDrugs = m.activeDrugs;
-      if (m.replace) { frames = m.frames; events = m.events; historyEnd = null; cursorTime = null; clearRegion(); }
-      else { frames.push(...m.frames); events.push(...m.events); }
+      if (m.replace) {
+        frames = m.frames; events = m.events; historyEnd = null; cursorTime = null; clearRegion();
+        pyramid.reset(frames);
+      } else {
+        const from = frames.length;
+        frames.push(...m.frames); events.push(...m.events);
+        for (let i = from; i < frames.length; i++) pyramid.push(i, frames[i]);
+      }
       renderState();
       if (m.frames.length || m.events.length || m.replace) renderEvents();
       dirty = true;
@@ -604,37 +630,22 @@ worker.onmessage = (event: MessageEvent) => {
       break;
     }
     case 'snapshot': {
+      // 「保存完整实验」:整份快照 JSON(可继续运行)
       const snapshot = m.snapshot as Snapshot;
-      if (m.purpose === 'autosave') {
-        // 自动保存:最近 96000 子样本(≈10 分钟)以 int16×5 通道 base64 紧凑编码
-        // (与 .rat 同精度,时间由下标重建),体积约 1.3MB,Firefox/Safari 5MB 配额内
-        const n = Math.min(snapshot.trace.length, 96000);
-        const trace = snapshot.trace.slice(-n);
-        const buf = new Int16Array(n * 5);
-        const put = (i: number, j: number, v: number) => {
-          buf[i * 5 + j] = Math.max(-32768, Math.min(32767, Math.round(v)));
-        };
-        trace.forEach((f, i) => {
-          put(i, 0, f.abp / CH_SCALE.abp);
-          put(i, 1, f.lvp / CH_SCALE.lvp);
-          put(i, 2, f.vbp / CH_SCALE.vbp);
-          put(i, 3, f.hf / CH_SCALE.hf);
-          put(i, 4, f.hr / CH_SCALE.hr);
-        });
-        const u8 = new Uint8Array(buf.buffer);
-        let bin = '';
-        for (let i = 0; i < u8.length; i += 0x8000) {
-          bin += String.fromCharCode(...u8.subarray(i, i + 0x8000));
-        }
-        const payload = {
-          format: 'ratheart-autosave', version: 2, modelVersion: snapshot.modelVersion,
-          savedAt: snapshot.savedAt, state: snapshot.state, events: snapshot.events,
-          traceLen: n, traceB64: btoa(bin)
-        };
-        try { localStorage.setItem('ratheart-simpro-session-v1', JSON.stringify(payload)); } catch { /* 容量不足时忽略 */ }
-      } else {
-        download(new Blob([JSON.stringify(snapshot, null, 1)], { type: 'application/json' }), filename('json'));
-      }
+      download(new Blob([JSON.stringify(snapshot, null, 1)], { type: 'application/json' }), filename('json'));
+      break;
+    }
+    case 'compact': {
+      // 自动保存:worker 已把最近 96000 子样本(≈10 分钟)打包成 int16×5 的 base64
+      // (与 .rat 同精度,时间由下标重建),体积约 1.3MB,Firefox/Safari 5MB 配额内;
+      // 格式 ratheart-autosave v2,与旧版自动保存可互读
+      const payload = {
+        format: 'ratheart-autosave', version: 2, modelVersion: m.modelVersion as string,
+        savedAt: new Date().toISOString(), state: m.state as SessionState, events: m.events as ExperimentEvent[],
+        traceLen: m.traceLen as number, traceB64: m.traceB64 as string
+      };
+      try { localStorage.setItem('ratheart-simpro-session-v1', JSON.stringify(payload)); } catch { /* 容量不足时忽略 */ }
+      autosaved = { points: state.points, events: events.length };
       break;
     }
     case 'csv': {
@@ -1084,9 +1095,16 @@ $('#worksheet-button')?.addEventListener('click', () => {
 
 // ---------------- 自动保存与恢复 ----------------
 
-setInterval(() => { if (state && state.points > 0) send('snapshot', { purpose: 'autosave' }); }, 20000);
+// 自动保存:每 20 s 一次,页面转入后台时立即保存。记下最近一次写入时的进度,
+// 暂停且没有新操作时数据未变,直接跳过——回看长曲线时不再有周期性卡顿
+function requestAutosave(force = false): void {
+  if (!state || state.points <= 0) return;
+  if (!force && state.points === autosaved.points && events.length === autosaved.events) return;
+  send('snapshot', { purpose: 'autosave' });
+}
+setInterval(() => requestAutosave(), 20000);
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'hidden' && state && state.points > 0) send('snapshot', { purpose: 'autosave' });
+  if (document.visibilityState === 'hidden') requestAutosave(true);
 });
 
 // 自动保存紧凑格式(ratheart-autosave v2)→ 完整快照:

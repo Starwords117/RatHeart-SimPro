@@ -1,5 +1,6 @@
 import { DRUGS, NERVE_PATHWAYS, doseList } from "./catalog.js";
 import { MODEL_VERSION, DEFAULT_WINDOW_POINTS, MIN_WINDOW_POINTS, MAX_WINDOW_POINTS, CH_SCALE, SAMPLE_DT } from "./core.js";
+import { ENVELOPE_MIN_POINTS, MAX_COLUMNS, MinMaxPyramid, allocColumns, columnExtrema, drawColumns } from "./waveform.js";
 const $ = (selector) => document.querySelector(selector);
 const worker = new Worker(new URL("./simulation.worker.js", import.meta.url), { type: "module" });
 const canvas = $("#trace-canvas");
@@ -16,6 +17,7 @@ let historyEnd = null;
 let dirty = true;
 let toastTimer;
 let broadcasting = false;
+let autosaved = { points: -1, events: -1 };
 const INK = "#202428", GRID = "#e7eaee", GRID_BASE = "#aab3bc", MUTED = "#606970";
 const CHANNEL_COLORS = { abp: "#b03a2e", lvp: "#245e9c", vbp: "#2e8b74", hf: "#b06f2e", hr: "#3a7d44" };
 const CHANNEL_LABELS = { abp: "ABP \u52A8\u8109\u8840\u538B mmHg", lvp: "LVP \u5DE6\u5BA4\u5185\u538B mmHg", vbp: "VBP \u9759\u8109\u538B mmHg", hf: "HF \u5FC3\u6536\u7F29\u529B", hr: "HR \u5FC3\u7387 bpm" };
@@ -23,6 +25,8 @@ const CHANNEL_KEYS = ["abp", "lvp", "vbp", "hf", "hr"];
 const CHANNEL_DEFAULT_MAX = { abp: 220, lvp: 220, vbp: 20, hf: 20, hr: 400 };
 const EVENT_COLORS = { dose: "#78818a", stimulus: "#8b7552", death: "#b03a2e", import: "#9aa4ad" };
 let currentRange = { start: 0, end: DEFAULT_WINDOW_POINTS, left: 46, right: 12, top: 8, bottom: 30, width: 800, height: 420 };
+const pyramid = new MinMaxPyramid();
+const columns = allocColumns();
 function send(type, data = {}) {
   worker.postMessage({ type, ...data });
 }
@@ -171,7 +175,8 @@ function drawChart() {
   currentRange = { start, end, left, right, top, bottom, width, height };
   globalThis.__chartRange = { start, end, frames: frames.length };
   const visibleCount = end - start;
-  const stride = Math.max(1, Math.floor(visibleCount / (plotW * 2)));
+  const envelope = visibleCount > ENVELOPE_MIN_POINTS && plotW <= MAX_COLUMNS;
+  const stride = envelope ? 1 : Math.max(1, Math.floor(visibleCount / (plotW * 2)));
   const ovDur = () => (frames[Math.min(end, frames.length) - 1]?.t ?? 0) - (frames[start]?.t ?? 0);
   context.save();
   context.beginPath();
@@ -208,9 +213,14 @@ function drawChart() {
   CHANNEL_KEYS.forEach((key, ch) => {
     const bandTop = top + ch * (bandH + bandGap);
     let ymax = CHANNEL_DEFAULT_MAX[key];
-    for (let i = start; i < end; i += stride) {
-      const v = frames[i][key];
-      if (v > ymax) ymax = v * 1.15;
+    if (envelope) {
+      columnExtrema(frames, key, start, end, plotW, columns, pyramid);
+      for (let c = 0; c < plotW; c++) if (columns.hi[c] > ymax) ymax = columns.hi[c] * 1.15;
+    } else {
+      for (let i = start; i < end; i += stride) {
+        const v = frames[i][key];
+        if (v > ymax) ymax = v * 1.15;
+      }
     }
     for (const ov of overlays) {
       for (const f of ov.frames) if (f[key] > ymax) ymax = f[key] * 1.15;
@@ -272,34 +282,39 @@ function drawChart() {
     context.beginPath();
     context.rect(left, bandTop, plotW, bandH);
     context.clip();
-    context.strokeStyle = CHANNEL_COLORS[key];
-    context.lineWidth = 1.4;
-    context.beginPath();
-    let pen = false;
-    for (let i = start; i < end; i += stride) {
-      const stop = Math.min(end, i + stride);
-      let min = frames[i][key], max = min, minI = i, maxI = i;
-      for (let j = i; j < stop; j++) {
-        const v = frames[j][key];
-        if (v < min) {
-          min = v;
-          minI = j;
+    if (envelope) {
+      context.fillStyle = CHANNEL_COLORS[key];
+      drawColumns(context, columns, plotW, left, dpr, ymin, ymax, bandH, yOf);
+    } else {
+      context.strokeStyle = CHANNEL_COLORS[key];
+      context.lineWidth = 1.4;
+      context.beginPath();
+      let pen = false;
+      for (let i = start; i < end; i += stride) {
+        const stop = Math.min(end, i + stride);
+        let min = frames[i][key], max = min, minI = i, maxI = i;
+        for (let j = i; j < stop; j++) {
+          const v = frames[j][key];
+          if (v < min) {
+            min = v;
+            minI = j;
+          }
+          if (v > max) {
+            max = v;
+            maxI = j;
+          }
         }
-        if (v > max) {
-          max = v;
-          maxI = j;
+        const first = Math.min(minI, maxI), second = Math.max(minI, maxI);
+        for (const idx of stride > 1 ? [first, second] : [i]) {
+          const x = left + (idx - start) / (visibleCount - 1) * plotW;
+          if (!pen) {
+            context.moveTo(x, yOf(frames[idx][key]));
+            pen = true;
+          } else context.lineTo(x, yOf(frames[idx][key]));
         }
       }
-      const first = Math.min(minI, maxI), second = Math.max(minI, maxI);
-      for (const idx of stride > 1 ? [first, second] : [i]) {
-        const x = left + (idx - start) / (visibleCount - 1) * plotW;
-        if (!pen) {
-          context.moveTo(x, yOf(frames[idx][key]));
-          pen = true;
-        } else context.lineTo(x, yOf(frames[idx][key]));
-      }
+      context.stroke();
     }
-    context.stroke();
     context.restore();
   });
   context.fillStyle = MUTED;
@@ -586,9 +601,12 @@ worker.onmessage = (event) => {
         historyEnd = null;
         cursorTime = null;
         clearRegion();
+        pyramid.reset(frames);
       } else {
+        const from = frames.length;
         frames.push(...m.frames);
         events.push(...m.events);
+        for (let i = from; i < frames.length; i++) pyramid.push(i, frames[i]);
       }
       renderState();
       if (m.frames.length || m.events.length || m.replace) renderEvents();
@@ -612,42 +630,25 @@ worker.onmessage = (event) => {
     }
     case "snapshot": {
       const snapshot = m.snapshot;
-      if (m.purpose === "autosave") {
-        const n = Math.min(snapshot.trace.length, 96e3);
-        const trace = snapshot.trace.slice(-n);
-        const buf = new Int16Array(n * 5);
-        const put = (i, j, v) => {
-          buf[i * 5 + j] = Math.max(-32768, Math.min(32767, Math.round(v)));
-        };
-        trace.forEach((f, i) => {
-          put(i, 0, f.abp / CH_SCALE.abp);
-          put(i, 1, f.lvp / CH_SCALE.lvp);
-          put(i, 2, f.vbp / CH_SCALE.vbp);
-          put(i, 3, f.hf / CH_SCALE.hf);
-          put(i, 4, f.hr / CH_SCALE.hr);
-        });
-        const u8 = new Uint8Array(buf.buffer);
-        let bin = "";
-        for (let i = 0; i < u8.length; i += 32768) {
-          bin += String.fromCharCode(...u8.subarray(i, i + 32768));
-        }
-        const payload = {
-          format: "ratheart-autosave",
-          version: 2,
-          modelVersion: snapshot.modelVersion,
-          savedAt: snapshot.savedAt,
-          state: snapshot.state,
-          events: snapshot.events,
-          traceLen: n,
-          traceB64: btoa(bin)
-        };
-        try {
-          localStorage.setItem("ratheart-simpro-session-v1", JSON.stringify(payload));
-        } catch {
-        }
-      } else {
-        download(new Blob([JSON.stringify(snapshot, null, 1)], { type: "application/json" }), filename("json"));
+      download(new Blob([JSON.stringify(snapshot, null, 1)], { type: "application/json" }), filename("json"));
+      break;
+    }
+    case "compact": {
+      const payload = {
+        format: "ratheart-autosave",
+        version: 2,
+        modelVersion: m.modelVersion,
+        savedAt: (/* @__PURE__ */ new Date()).toISOString(),
+        state: m.state,
+        events: m.events,
+        traceLen: m.traceLen,
+        traceB64: m.traceB64
+      };
+      try {
+        localStorage.setItem("ratheart-simpro-session-v1", JSON.stringify(payload));
+      } catch {
       }
+      autosaved = { points: state.points, events: events.length };
       break;
     }
     case "csv": {
@@ -1097,11 +1098,14 @@ $("#worksheet-button")?.addEventListener("click", () => {
     download(new Blob(["\uFEFF" + csv], { type: "text/csv" }), filename("worksheet.csv"));
   });
 });
-setInterval(() => {
-  if (state && state.points > 0) send("snapshot", { purpose: "autosave" });
-}, 2e4);
+function requestAutosave(force = false) {
+  if (!state || state.points <= 0) return;
+  if (!force && state.points === autosaved.points && events.length === autosaved.events) return;
+  send("snapshot", { purpose: "autosave" });
+}
+setInterval(() => requestAutosave(), 2e4);
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "hidden" && state && state.points > 0) send("snapshot", { purpose: "autosave" });
+  if (document.visibilityState === "hidden") requestAutosave(true);
 });
 function decodeAutosave(data) {
   try {

@@ -1,3 +1,4 @@
+import { ENVELOPE_MIN_POINTS, MAX_COLUMNS, allocColumns, columnExtrema, drawColumns } from "./waveform.js";
 const $ = (selector) => document.querySelector(selector);
 const canvas = $("#trace-canvas");
 const context = canvas.getContext("2d");
@@ -6,6 +7,7 @@ let frames = [];
 let events = [];
 let dirty = true;
 let lastRenderedEventCount = -1;
+const columns = allocColumns();
 const CHANNEL_KEYS = ["abp", "lvp", "vbp", "hf", "hr"];
 const CHANNEL_COLORS = { abp: "#b03a2e", lvp: "#245e9c", vbp: "#2e8b74", hf: "#b06f2e", hr: "#3a7d44" };
 const CHANNEL_LABELS = { abp: "ABP", lvp: "LVP", vbp: "VBP", hf: "HF", hr: "HR" };
@@ -90,7 +92,8 @@ function drawChart() {
   const pw = width - left - right, ph = height - top - bottom;
   const bandGap = 18;
   const bandH = (ph - bandGap * (CHANNEL_KEYS.length - 1)) / CHANNEL_KEYS.length;
-  const stride = Math.max(1, Math.floor((end - start) / (pw * 2)));
+  const envelope = end - start > ENVELOPE_MIN_POINTS && Math.floor(pw) <= MAX_COLUMNS;
+  const stride = envelope ? 1 : Math.max(1, Math.floor((end - start) / (pw * 2)));
   const t0 = frames[start].t, t1 = frames[end - 1].t;
   const CHART_KINDS = /* @__PURE__ */ new Set(["dose", "stimulus", "death", "import"]);
   ctx.save();
@@ -123,7 +126,12 @@ function drawChart() {
   CHANNEL_KEYS.forEach((key, ch) => {
     const bandTop = top + ch * (bandH + bandGap);
     let ymax = CHANNEL_DEFAULT_MAX[key];
-    for (let i = start; i < end; i += stride) if (frames[i][key] > ymax) ymax = frames[i][key] * 1.15;
+    if (envelope) {
+      columnExtrema(frames, key, start, end, pw, columns);
+      for (let c = 0; c < Math.floor(pw); c++) if (columns.hi[c] > ymax) ymax = columns.hi[c] * 1.15;
+    } else {
+      for (let i = start; i < end; i += stride) if (frames[i][key] > ymax) ymax = frames[i][key] * 1.15;
+    }
     if (key === "hr") ymax = Math.max(ymax, 400);
     const ymin = 0;
     const yOf = (v) => bandTop + bandH - (v - ymin) / (ymax - ymin) * bandH;
@@ -151,27 +159,32 @@ function drawChart() {
     ctx.beginPath();
     ctx.rect(left, bandTop, pw, bandH);
     ctx.clip();
-    ctx.strokeStyle = CHANNEL_COLORS[key];
-    ctx.lineWidth = 1.2;
-    ctx.beginPath();
-    let pen = false;
-    for (let i = start; i < end; i += stride) {
-      const stop = Math.min(end, i + stride);
-      let minI = i, maxI = i;
-      for (let j = i; j < stop; j++) {
-        if (frames[j][key] < frames[minI][key]) minI = j;
-        if (frames[j][key] > frames[maxI][key]) maxI = j;
+    if (envelope) {
+      ctx.fillStyle = CHANNEL_COLORS[key];
+      drawColumns(ctx, columns, pw, left, dpr, ymin, ymax, bandH, yOf);
+    } else {
+      ctx.strokeStyle = CHANNEL_COLORS[key];
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      let pen = false;
+      for (let i = start; i < end; i += stride) {
+        const stop = Math.min(end, i + stride);
+        let minI = i, maxI = i;
+        for (let j = i; j < stop; j++) {
+          if (frames[j][key] < frames[minI][key]) minI = j;
+          if (frames[j][key] > frames[maxI][key]) maxI = j;
+        }
+        const first = Math.min(minI, maxI), second = Math.max(minI, maxI);
+        for (const idx of stride > 1 ? [first, second] : [i]) {
+          const xx = left + (idx - start) / (end - start - 1) * pw;
+          if (!pen) {
+            ctx.moveTo(xx, yOf(frames[idx][key]));
+            pen = true;
+          } else ctx.lineTo(xx, yOf(frames[idx][key]));
+        }
       }
-      const first = Math.min(minI, maxI), second = Math.max(minI, maxI);
-      for (const idx of stride > 1 ? [first, second] : [i]) {
-        const xx = left + (idx - start) / (end - start - 1) * pw;
-        if (!pen) {
-          ctx.moveTo(xx, yOf(frames[idx][key]));
-          pen = true;
-        } else ctx.lineTo(xx, yOf(frames[idx][key]));
-      }
+      ctx.stroke();
     }
-    ctx.stroke();
     ctx.restore();
   });
   ctx.fillStyle = "#626d77";

@@ -111,6 +111,8 @@ export interface Dose { drugId: string; dose: number; }
 // 原版 TElement.InitialisePressureRange
 const NEG_HUGE = -1e38;
 const POS_HUGE = 1e38;
+// int16 饱和:ADC 标度编码(.rat 导出与自动保存共用)
+const clamp16 = (v: number) => v > 32767 ? 32767 : v < -32768 ? -32768 : v;
 
 function newElement(volume0: number, volume: number, conductance: number, elastance: number): ElementState {
   return { conductance, elastance, volume, volume0, pressure: 0, flow: 0, minP: 0, maxP: 0, meanP: 0, pressureLo: POS_HUGE, pressureHi: NEG_HUGE, tLo: 0, tHi: 0 };
@@ -572,18 +574,28 @@ export class Experiment {
     const text = lines.join('\r\n') + '\r\n';
     const encoded = new TextEncoder().encode(text);
     header.set(encoded.slice(0, 20400));
-    const data = new Int16Array(this.trace.length * 5);
-    this.trace.forEach((f, i) => {
-      data[i * 5] = Math.round(f.abp / CH_SCALE.abp);
-      data[i * 5 + 1] = Math.round(f.lvp / CH_SCALE.lvp);
-      data[i * 5 + 2] = Math.round(f.vbp / CH_SCALE.vbp);
-      data[i * 5 + 3] = Math.round(f.hf / CH_SCALE.hf);
-      data[i * 5 + 4] = Math.round(f.hr / CH_SCALE.hr);
-    });
+    const data = this.compactTrace().data;
     const out = new Uint8Array(20400 + data.byteLength);
     out.set(header, 0);
     out.set(new Uint8Array(data.buffer), 20400);
     return out.buffer;
+  }
+
+  /** 最近 maxPoints 个子样本的 int16×5 交错编码（与 .rat 同精度，时间由下标重建）。
+   *  自动保存用：worker 内直接打包回传，不必对整条 trace 做 JSON 深拷贝。 */
+  compactTrace(maxPoints = this.trace.length): { traceLen: number; data: Int16Array } {
+    const traceLen = Math.min(this.trace.length, maxPoints);
+    const offset = this.trace.length - traceLen;
+    const data = new Int16Array(traceLen * 5);
+    for (let i = 0; i < traceLen; i++) {
+      const f = this.trace[offset + i], at = i * 5;
+      data[at] = clamp16(Math.round(f.abp / CH_SCALE.abp));
+      data[at + 1] = clamp16(Math.round(f.lvp / CH_SCALE.lvp));
+      data[at + 2] = clamp16(Math.round(f.vbp / CH_SCALE.vbp));
+      data[at + 3] = clamp16(Math.round(f.hf / CH_SCALE.hf));
+      data[at + 4] = clamp16(Math.round(f.hr / CH_SCALE.hr));
+    }
+    return { traceLen, data };
   }
 
   /** 当前血药浓度（mg/kg）摘要（显示用） */

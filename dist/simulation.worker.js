@@ -1,8 +1,14 @@
-import { Experiment, POINT_DT } from "./core.js";
+import { Experiment, MODEL_VERSION, POINT_DT } from "./core.js";
 const scope = globalThis;
 let experiment = new Experiment(true);
 let sentFrames = 0, sentEvents = 0;
 let last = performance.now(), budget = 0;
+const AUTOSAVE_POINTS = 96e3;
+function base64(bytes) {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 32768) bin += String.fromCharCode(...bytes.subarray(i, i + 32768));
+  return btoa(bin);
+}
 const BROADCAST_WINDOW = 18e3;
 let broadcastOn = false, broadcastSeq = 0, bSentFrames = 0, bSentEvents = 0, lastBroadcast = 0, broadcastFull = false;
 let broadcastRoom = "", broadcastToken = "", broadcastBase = "";
@@ -116,6 +122,11 @@ scope.onmessage = (event) => {
       send();
       break;
     case "snapshot":
+      if (m.purpose === "autosave") {
+        const { traceLen, data } = experiment.compactTrace(AUTOSAVE_POINTS);
+        scope.postMessage({ type: "compact", modelVersion: MODEL_VERSION, state: experiment.state, events: experiment.events, traceLen, traceB64: base64(new Uint8Array(data.buffer)) });
+        break;
+      }
       scope.postMessage({ type: "snapshot", purpose: m.purpose ?? "download", snapshot: experiment.exportSnapshot() });
       break;
     case "csv":

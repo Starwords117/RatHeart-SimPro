@@ -4,12 +4,20 @@
 // （worker 定时器不受页面后台节流影响）。
 // ============================================================
 
-import { Experiment, POINT_DT } from './core.js';
+import { Experiment, MODEL_VERSION, POINT_DT } from './core.js';
 
 const scope = globalThis as any;
 let experiment = new Experiment(true);
 let sentFrames = 0, sentEvents = 0;
 let last = performance.now(), budget = 0;
+
+// 自动保存回传:最近 96000 子样本(≈10 分钟)的 int16×5 交错编码,base64 后约 1.3MB
+const AUTOSAVE_POINTS = 96000;
+function base64(bytes: Uint8Array): string {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
 
 // Online 授课广播
 // 房间隔离:每位教师一个 room(学生 follow.html?room=xxx);token 为教师
@@ -85,7 +93,17 @@ scope.onmessage = (event: MessageEvent) => {
     case 'model': experiment.setPithed(m.value); send(); break;
     case 'noise': experiment.setNoise(m.value); send(); break;
     case 'flatten': experiment.setFlattenAfterDeath(m.value); send(); break;
-    case 'snapshot': scope.postMessage({ type: 'snapshot', purpose: m.purpose ?? 'download', snapshot: experiment.exportSnapshot() }); break;
+    case 'snapshot':
+      if (m.purpose === 'autosave') {
+        // 自动保存只需最近 AUTOSAVE_POINTS 子样本:在此直接打包回传。此前走
+        // exportSnapshot()(整条 trace 的 JSON 深拷贝)再整包结构化克隆到主线程,
+        // 长实验下每 20 s 让仿真停摆、界面冻结数百毫秒
+        const { traceLen, data } = experiment.compactTrace(AUTOSAVE_POINTS);
+        scope.postMessage({ type: 'compact', modelVersion: MODEL_VERSION, state: experiment.state, events: experiment.events, traceLen, traceB64: base64(new Uint8Array(data.buffer)) });
+        break;
+      }
+      scope.postMessage({ type: 'snapshot', purpose: m.purpose ?? 'download', snapshot: experiment.exportSnapshot() });
+      break;
     case 'csv': scope.postMessage({ type: 'csv', trace: experiment.trace, events: experiment.events }); break;
     case 'rat-export': scope.postMessage({ type: 'rat', buffer: experiment.exportRAT() }); break;
     case 'restore':
